@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Supercar: Velocity Run</title>
+    <!-- Load Tailwind CSS for easy styling --><script src="https://cdn.tailwindcss.com"></script>
+    <!-- Load Tone.js for sound generation --><script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;700&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #0d0d0d;
+            /* Ensure content fits the viewport fully on mobile */
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            margin: 0;
+            overflow: hidden;
+        }
+        
+        /* NEW: Wrapper to manage fluid size and aspect ratio */
+        #canvas-wrapper {
+            /* Max size constraints for larger screens */
+            max-width: 90vw; 
+            max-height: 80vh; 
+            /* Enforce 400x600 (2:3) aspect ratio */
+            aspect-ratio: 4 / 6; 
+            width: 100%;
+            height: auto;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            margin-bottom: 1rem; /* Space below canvas */
+        }
+        
+        /* NEW: Canvas uses 100% of the fluid wrapper size */
+        #gameCanvas {
+            width: 100%;
+            height: 100%;
+            border: 4px solid #f97316; /* Flash Red/Yellow accent */
+            background: linear-gradient(to bottom, #1f2937, #111827);
+            cursor: pointer;
+            box-shadow: 0 0 40px rgba(255, 165, 0, 0.4);
+        }
+        .ui-panel {
+            background-color: rgba(31, 41, 55, 0.95);
+            border: 2px solid #f97316;
+            backdrop-filter: blur(5px);
+            max-width: 400px; /* Limit control panel width to match canvas max width */
+        }
+    </style>
+</head>
+<body class="selection:bg-yellow-400 selection:text-gray-900">
+
+    <div id="gameContainer" class="flex flex-col items-center p-4">
+        <h1 class="text-4xl font-bold mb-4 text-yellow-400">🏎️ VELOCITY RUN 🏎️</h1>
+        
+        <!-- Canvas now placed inside a wrapper and fixed width/height attributes removed -->
+        <div id="canvas-wrapper">
+            <canvas id="gameCanvas"></canvas>
+        </div>
+        
+        <div id="controls" class="w-full mt-4 p-4 rounded-xl ui-panel text-white shadow-xl">
+            <h2 class="text-xl font-semibold mb-2 text-center text-red-500">Controls</h2>
+            <div class="text-sm space-y-1">
+                <p><strong>⬅️ Left Arrow:</strong> Move Left Lane</p>
+                <p><strong>➡️ Right Arrow:</strong> Move Right Lane</p>
+                <p><strong>⬆️ Up Arrow / Space:</strong> Jump (Power Boost)</p>
+            </div>
+            <p id="gameStatus" class="mt-4 text-center font-bold text-lg text-green-400">Click to Start!</p>
+        </div>
+    </div>
+
+    <script>
+        // --- Game Setup ---
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        
+        // Define the target high-resolution for drawing (kept constant)
+        const TARGET_WIDTH = 400; 
+        const TARGET_HEIGHT = 600; 
+
+        // Global variables updated on resize
+        let WIDTH = TARGET_WIDTH; 
+        let HEIGHT = TARGET_HEIGHT; 
+        let lanes = []; 
+
+        const GROUND_COLOR = '#4b5563'; 
+        const CAR_IMAGE_URL = 'image_d6887c.png'; 
+
+        // Game State Variables
+        let car;
+        let obstacles = [];
+        let score = 0;
+        let gameSpeed = 5;
+        let gameRunning = false;
+        let obstacleSpawnTimer = 0;
+        let SPAWN_INTERVAL = 90; 
+        let lastTime = 0;
+        let deltaTime = 0;
+        let speedTickCounter = 0;
+        
+        const statusElement = document.getElementById('gameStatus');
+        
+        // --- NEW: Responsive Function ---
+        function resizeCanvas() {
+            // Set the internal canvas resolution to the constant target resolution
+            // This ensures all drawing coordinates remain consistent (400x600)
+            canvas.width = TARGET_WIDTH; 
+            canvas.height = TARGET_HEIGHT;
+            
+            // Update global constants that rely on canvas size
+            WIDTH = canvas.width;
+            HEIGHT = canvas.height;
+            lanes = [WIDTH / 4, WIDTH / 2, 3 * WIDTH / 4];
+            
+            // Re-draw initial state if the game isn't running
+            if (!gameRunning) {
+                initialDraw();
+            }
+        }
+        
+        // --- Utility Functions ---
+        function showMessage(text, color = 'text-green-400') {
+            statusElement.textContent = text;
+            statusElement.className = `mt-4 text-center font-bold text-lg ${color}`;
+        }
+        
+        function getUserId() {
+            return (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') 
+                ? crypto.randomUUID() 
+                : Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
+        }
+
+        // --- Audio Setup ---
+        let jumpSynth;
+        let collisionNoise;
+        let speedTickSynth;
+        let laneChangeSynth; 
+        let audioReady = false; 
+
+        function startAudio() {
+            if (audioReady) return;
+            try {
+                Tone.start().then(() => {
+                    audioReady = true;
+                    
+                    // 1. Jump Sound (Power Boost): Sharp, quick sine wave tone for a 'Whoosh'
+                    jumpSynth = new Tone.Synth({
+                        oscillator: { type: "sine" },
+                        envelope: { attack: 0.01, decay: 0.1, sustain: 0, release: 0.05 }
+                    }).toDestination();
+                    
+                    // 2. Collision Sound: Heavy, quick burst of low noise (Improved for 'thud')
+                    collisionNoise = new Tone.NoiseSynth({
+                        noise: { type: "brown" },
+                        envelope: { attack: 0.01, decay: 0.5, sustain: 0, release: 0.1, exponent: 1.5 }
+                    }).chain(new Tone.Filter(100, "lowpass"), Tone.Destination);
+
+                    // 3. Speed Tick (Engine/Velocity)
+                    speedTickSynth = new Tone.MembraneSynth({
+                        pitchDecay: 0.005,
+                        octaves: 1,
+                        envelope: { attack: 0.001, decay: 0.05, sustain: 0 }
+                    }).toDestination();
+                    
+                    // 4. Lane Change Sound: Simple square wave 'blip'
+                    laneChangeSynth = new Tone.Synth({
+                        oscillator: { type: "square" },
+                        envelope: { attack: 0.001, decay: 0.05, sustain: 0 }
+                    }).toDestination();
+                });
+            } catch (e) {
+                console.error("Failed to start audio context:", e);
+            }
+        }
+
+        // --- 1. Car Character Class ---
+        class Car {
+            constructor() {
+                this.w = 60; 
+                this.h = 40; 
+                this.currentLaneIndex = 1;
+                // Use dynamically set lanes/HEIGHT
+                this.x = lanes[this.currentLaneIndex] - this.w / 2;
+                this.y = HEIGHT - 70; 
+                this.baseY = this.y;
+                
+                this.isJumping = false;
+                this.velocity = 0;
+                this.gravity = 1;
+
+                this.image = new Image();
+                this.image.onload = () => {
+                    this.imageLoaded = true;
+                };
+                this.image.onerror = () => {
+                    console.warn("Car image failed to load. Using fallback rectangle.");
+                    this.imageLoaded = false;
+                };
+                this.image.src = CAR_IMAGE_URL;
+                this.imageLoaded = false; 
+            }
+            
+            // Used after resize to reset car position
+            resetPosition() {
+                this.y = HEIGHT - 70;
+                this.baseY = this.y;
+                this.x = lanes[this.currentLaneIndex] - this.w / 2;
+            }
+
+            update() {
+                if (this.isJumping) {
+                    this.y -= this.velocity;
+                    this.velocity -= this.gravity;
+                    
+                    if (this.y >= this.baseY) {
+                        this.y = this.baseY;
+                        this.isJumping = false;
+                        this.velocity = 0;
+                    }
+                }
+            }
+
+            draw() {
+                if (this.imageLoaded) {
+                    ctx.drawImage(this.image, this.x, this.y, this.w, this.h);
+                } else {
+                    ctx.fillStyle = '#fde047'; 
+                    ctx.strokeStyle = '#1f2937'; 
+                    ctx.lineWidth = 2;
+                    
+                    ctx.fillRect(this.x, this.y, this.w, this.h);
+                    ctx.strokeRect(this.x, this.y, this.w, this.h);
+                    
+                    ctx.fillStyle = '#ef4444'; 
+                    ctx.fillRect(this.x + 5, this.y + 5, 10, 10);
+                    ctx.fillRect(this.x + this.w - 15, this.y + 5, 10, 10);
+                }
+            }
+
+            jump() {
+                if (!this.isJumping) {
+                    this.isJumping = true;
+                    this.velocity = 18; 
+                    if (audioReady && jumpSynth) {
+                        jumpSynth.triggerAttackRelease("C6", "8n"); 
+                    }
+                }
+            }
+
+            moveLane(direction) {
+                let newIndex = this.currentLaneIndex + direction;
+                if (newIndex >= 0 && newIndex < lanes.length) {
+                    this.currentLaneIndex = newIndex;
+                    this.x = lanes[this.currentLaneIndex] - this.w / 2;
+                    
+                    if (audioReady && laneChangeSynth) {
+                        laneChangeSynth.triggerAttackRelease("G4", "16n");
+                    }
+                }
+            }
+        }
+
+        // --- 2. Obstacle Class (Now a Vehicle/Truck & Barrel) ---
+        class Obstacle {
+            constructor(lane_x, speed, type = 'truck') {
+                this.type = type;
+                this.speed = speed;
+                
+                if (type === 'truck') {
+                    this.w = 70; // Truck width
+                    this.h = 120; // Truck height (Tall)
+                    this.color = '#cc0000';
+                } else { // type === 'barrel'
+                    this.w = 40; // Barrel width (Small)
+                    this.h = 40; // Barrel height (Low to the ground)
+                    this.color = '#a0522d'; // Sienna Brown
+                }
+
+                this.x = lane_x - this.w / 2;
+                this.y = -this.h; 
+            }
+
+            update() {
+                this.y += this.speed * (60 * deltaTime); 
+                if (this.y > HEIGHT) {
+                    return true; 
+                }
+                return false;
+            }
+
+            draw() {
+                if (this.type === 'truck') {
+                    // Draw Stylized Truck (matches screenshot aesthetic)
+                    
+                    // Main body (Red)
+                    ctx.fillStyle = this.color;
+                    ctx.fillRect(this.x, this.y + 20, this.w, this.h - 20); // Truck bed/main body
+
+                    // Cab (Darker Red or Grey)
+                    ctx.fillStyle = '#990000'; // Darker Red for cab
+                    ctx.fillRect(this.x, this.y, this.w, 40);
+
+                    // Window (Grey)
+                    ctx.fillStyle = '#6b7280'; 
+                    ctx.fillRect(this.x + 10, this.y + 10, this.w - 20, 20); 
+
+                    // Wheels (Black/Grey rectangles)
+                    ctx.fillStyle = '#1f2937';
+                    ctx.fillRect(this.x - 5, this.y + this.h - 10, 10, 20); // Left Wheel
+                    ctx.fillRect(this.x + this.w - 5, this.y + this.h - 10, 10, 20); // Right Wheel
+
+                    // Outline
+                    ctx.strokeStyle = '#ffffff';
+                    ctx.lineWidth = 1;
+                    ctx.strokeRect(this.x, this.y, this.w, this.h);
+                } else { 
+                    // Draw Stylized Barrel (New Feature)
+                    
+                    // Main Barrel Body (Brown)
+                    ctx.fillStyle = this.color;
+                    ctx.fillRect(this.x, this.y + 5, this.w, this.h - 10);
+
+                    // Top/Bottom Rings (Gold/Yellow)
+                    ctx.fillStyle = '#fde047'; 
+                    ctx.fillRect(this.x, this.y, this.w, 5); // Top ring
+                    ctx.fillRect(this.x, this.y + this.h - 5, this.w, 5); // Bottom ring
+                    
+                    // Side Lines (for barrel shape)
+                    ctx.strokeStyle = '#8b4513';
+                    ctx.lineWidth = 2;
+                    ctx.beginPath();
+                    ctx.moveTo(this.x, this.y + 15);
+                    ctx.lineTo(this.x + this.w, this.y + 15);
+                    ctx.stroke();
+                }
+            }
+            
+            getBounds() {
+                return { left: this.x, right: this.x + this.w, top: this.y, bottom: this.y + this.h };
+            }
+        }
+
+        // --- Collision Detection (AABB) ---
+        function checkCollision(car, obstacle) {
+            const buffer = 5; 
+            const f = { 
+                left: car.x + buffer, 
+                right: car.x + car.w - buffer, 
+                top: car.y + buffer, 
+                bottom: car.y + car.h 
+            };
+            const o = obstacle.getBounds();
+            
+            return f.left < o.right &&
+                   f.right > o.left &&
+                   f.top < o.bottom &&
+                   f.bottom > o.top;
+        }
+
+        // --- Main Game Functions ---
+        
+        function initGame() {
+            startAudio(); 
+            // Ensure car is instantiated after dimensions are set
+            if (!car) { car = new Car(); } else { car.resetPosition(); }
+            obstacles = [];
+            score = 0;
+            gameSpeed = 5;
+            obstacleSpawnTimer = 0;
+            speedTickCounter = 0;
+            gameRunning = true;
+            showMessage("Race Time! Dodge the trucks!", 'text-red-400');
+            lastTime = performance.now(); 
+            gameLoop();
+        }
+
+        function gameOver() {
+            gameRunning = false;
+            
+            if (audioReady && collisionNoise) {
+                collisionNoise.triggerAttackRelease("0.5"); 
+            }
+            
+            showMessage(`CRASH! Final Velocity: ${score}. Click to restart.`, 'text-yellow-400');
+        }
+
+        function update() {
+            car.update();
+
+            score++;
+            if (score % 300 === 0) {
+                gameSpeed += 0.5; 
+            }
+            
+            speedTickCounter++;
+            if (audioReady && speedTickSynth && speedTickCounter % (15 - Math.min(10, Math.floor(gameSpeed * 0.5))) === 0) {
+                 speedTickSynth.triggerAttackRelease("G6", "32n", "+0.01");
+            }
+
+            obstacleSpawnTimer++;
+            if (obstacleSpawnTimer >= SPAWN_INTERVAL) {
+                const laneChoice = lanes[Math.floor(Math.random() * lanes.length)];
+                
+                // Randomly choose between a truck (70% chance) and a barrel (30% chance)
+                const obstacleType = Math.random() < 0.7 ? 'truck' : 'barrel'; 
+                
+                const newObstacle = new Obstacle(laneChoice, gameSpeed, obstacleType);
+                obstacles.push(newObstacle);
+                obstacleSpawnTimer = 0;
+            }
+
+            for (let i = obstacles.length - 1; i >= 0; i--) {
+                const obstacle = obstacles[i];
+                const removed = obstacle.update();
+                
+                if (removed) {
+                    obstacles.splice(i, 1);
+                } else if (checkCollision(car, obstacle)) {
+                    gameOver();
+                    return;
+                }
+            }
+        }
+
+        function draw() {
+            ctx.clearRect(0, 0, WIDTH, HEIGHT);
+            
+            ctx.fillStyle = GROUND_COLOR;
+            ctx.fillRect(0, HEIGHT - 20, WIDTH, 20); 
+            
+            ctx.strokeStyle = '#cbd5e1'; 
+            ctx.lineWidth = 3;
+            ctx.setLineDash([15, 15]);
+            for (let i = 0; i < lanes.length - 1; i++) {
+                const dashOffset = (performance.now() * gameSpeed * 0.1) % 30; 
+                ctx.lineDashOffset = dashOffset;
+                ctx.beginPath();
+                ctx.moveTo(lanes[i] + lanes[0] / 2, 0);
+                ctx.lineTo(lanes[i] + lanes[0] / 2, HEIGHT - 20);
+                ctx.stroke();
+            }
+            ctx.setLineDash([]); 
+
+            car.draw();
+            obstacles.forEach(o => o.draw());
+
+            ctx.fillStyle = '#fde047';
+            ctx.font = 'bold 24px Inter';
+            ctx.fillText(`Velocity: ${score}`, 10, 30);
+            ctx.fillStyle = '#ffffff';
+            ctx.font = '16px Inter';
+            ctx.fillText(`Speed: ${gameSpeed.toFixed(1)}`, 10, 55);
+        }
+
+        function gameLoop(currentTime) {
+            if (!gameRunning) return;
+
+            deltaTime = (currentTime - lastTime) / 1000; 
+            lastTime = currentTime;
+
+            update();
+            draw();
+            
+            requestAnimationFrame(gameLoop);
+        }
+        
+        // --- Input Handling ---
+        
+        document.addEventListener('keydown', (e) => {
+            if (!gameRunning) startAudio(); 
+
+            if (!gameRunning) return;
+            if (e.key === 'ArrowLeft' || e.key === 'a') {
+                car.moveLane(-1);
+            } else if (e.key === 'ArrowRight' || e.key === 'd') {
+                car.moveLane(1);
+            } else if (e.key === 'ArrowUp' || e.key === ' ' || e.key === 'w') {
+                e.preventDefault(); 
+                car.jump();
+            }
+        });
+        
+        canvas.addEventListener('click', () => {
+            if (!gameRunning) {
+                initGame();
+            }
+        });
+
+        // Initialize display before starting
+        function initialDraw() {
+            // Ensure car exists before drawing
+            if (!car) {
+                car = new Car();
+            } else {
+                car.resetPosition(); // Reset position if canvas resized
+            }
+
+            ctx.clearRect(0, 0, WIDTH, HEIGHT);
+            
+            ctx.fillStyle = GROUND_COLOR;
+            ctx.fillRect(0, HEIGHT - 20, WIDTH, 20);
+            
+            ctx.fillStyle = '#fde047';
+            ctx.font = 'bold 30px Inter';
+            ctx.textAlign = 'center';
+            ctx.fillText('SUPERCAR: VELOCITY RUN', WIDTH / 2, HEIGHT / 3);
+            ctx.font = '20px Inter';
+            ctx.fillText('Click to Start', WIDTH / 2, HEIGHT / 3 + 40);
+            ctx.textAlign = 'left';
+            
+            car.draw();
+        }
+
+        // Call resize immediately to set initial dimensions and draw the start screen
+        resizeCanvas();
+        
+        // Listen for window resize events to ensure it stays responsive
+        window.addEventListener('resize', resizeCanvas);
+        
+    </script>
+</body>
+</html>
